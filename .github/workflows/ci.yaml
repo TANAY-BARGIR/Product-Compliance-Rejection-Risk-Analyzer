@@ -1,0 +1,120 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+# Test and Lint can run in parallel because lint is entirely wokring in frontend directory whereas tests aree only written for backend unit and integration testing.
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./compliance-frontend
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: compliance-frontend/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run Eslint
+        run: npm run lint
+
+      - name: frontend-lint-build
+        run: npm run build
+
+  tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./compliance-backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: my_app_user
+          POSTGRES_PASSWORD: my_secret_password
+          POSTGRES_DB: my_app_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U my_app_user -d my_app_db"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: compliance-backend/package-lock.json
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run tests
+        env:
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_USER: my_app_user
+          DB_PASSWORD: my_secret_password
+          DB_NAME: my_app_db
+          PORT: 3000
+        run: npm run test
+  
+  build-and-deploy:
+    needs: [lint,tests]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false # If frontend fails, still finish backend
+      matrix:
+        include:
+          - service: backend
+            context: ./compliance-backend
+            build_args: ""
+          - service: frontend
+            context: ./compliance-frontend
+            build_args: VITE_API_URL=${{ vars.VITE_API_URL }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ghcr.io/tanay-bargir/product-compliance-rejection-risk-analyzer-${{ matrix.service }}:${{ github.sha }}
+            ghcr.io/tanay-bargir/product-compliance-rejection-risk-analyzer-${{ matrix.service }}:latest
+          build-args: ${{ matrix.build_args }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}

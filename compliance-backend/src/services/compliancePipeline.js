@@ -243,11 +243,14 @@ async function runExplanation(context) {
 // ── Stage 7: PERSISTENCE ─────────────────────────────────────
 
 async function runPersistence(context) {
+  const client = await db.pool.connect();
   try {
+    await client.query('BEGIN');
+
     // 1. Insert evaluation (with user_id fallback for pre-migration DBs)
     let evalResult;
     try {
-      evalResult = await db.query(
+      evalResult = await client.query(
         `INSERT INTO evaluations
           (user_id, product_name, category, status, risk_score, risk_level,
            total_violations, total_borderlines, missing_data_count,
@@ -271,7 +274,7 @@ async function runPersistence(context) {
     } catch (insertErr) {
       if (insertErr.message && insertErr.message.includes('user_id')) {
         console.warn('⚠️  user_id column not found — falling back without it');
-        evalResult = await db.query(
+        evalResult = await client.query(
           `INSERT INTO evaluations
             (product_name, category, status, risk_score, risk_level,
              total_violations, total_borderlines, missing_data_count,
@@ -301,7 +304,7 @@ async function runPersistence(context) {
 
     // 2. Insert violations (backward compat)
     for (const v of context.violations) {
-      await db.query(
+      await client.query(
         `INSERT INTO violations
           (evaluation_id, rule_id, rule_name, severity, description, limit_readable, actual_percent)
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -311,7 +314,7 @@ async function runPersistence(context) {
 
     // 3. Insert ALL rule outcomes (full audit trail)
     for (const o of context.allOutcomes) {
-      await db.query(
+      await client.query(
         `INSERT INTO rule_outcomes
           (evaluation_id, test_module, rule_id, rule_name, rule_type,
            target_code, outcome, severity, limit_value, actual_value,
@@ -328,7 +331,7 @@ async function runPersistence(context) {
 
     // 4. Insert evaluation stages
     for (const s of context.stages) {
-      await db.query(
+      await client.query(
         `INSERT INTO evaluation_stages
           (evaluation_id, stage_name, stage_order, status, duration_ms, details)
          VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -336,9 +339,13 @@ async function runPersistence(context) {
       );
     }
 
+    await client.query('COMMIT');
     console.log(`💾 Evaluation persisted with ID: ${evalId}`);
   } catch (error) {
-    console.error("⚠️ Failed to persist evaluation:", error.message);
+    await client.query('ROLLBACK');
+    console.error("⚠️ Failed to persist evaluation, transaction rolled back:", error.message);
+  } finally {
+    client.release();
   }
 }
 
